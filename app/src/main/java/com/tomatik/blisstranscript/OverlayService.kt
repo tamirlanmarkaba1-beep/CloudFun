@@ -2,11 +2,15 @@ package com.tomatik.blisstranscript
 
 import android.accessibilityservice.AccessibilityService
 import android.content.SharedPreferences
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.SystemClock
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -17,11 +21,11 @@ import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
 import android.widget.FrameLayout
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import kotlin.math.abs
 
 /** Кружки поверх приложений: меню шифров и отдельный «перевести». */
@@ -32,6 +36,12 @@ class OverlayService : AccessibilityService() {
     private var quickBubble: FrameLayout? = null
     private var panel: FrameLayout? = null
     private var closedAt = 0L
+
+    private val handler = Handler(Looper.getMainLooper())
+    /** Последнее поле ввода, с которым работал пользователь (запоминаем только ссылку). */
+    private var remembered: AccessibilityNodeInfo? = null
+    private var note: TextView? = null
+    private val hideNote = Runnable { note?.let { wm.removeView(it) }; note = null }
 
     // для отмены повторным нажатием
     private var lastNode: AccessibilityNodeInfo? = null
@@ -49,8 +59,11 @@ class OverlayService : AccessibilityService() {
         syncBubbles()
     }
 
-    // за набором текста не следим: поле читается только по нажатию
-    override fun onAccessibilityEvent(event: AccessibilityEvent) {}
+    // текст по событиям не читаем: только запоминаем, где поле ввода
+    override fun onAccessibilityEvent(event: AccessibilityEvent) {
+        val src = event.source ?: return
+        if (usable(src)) remembered = src
+    }
 
     override fun onInterrupt() {}
 
@@ -58,6 +71,8 @@ class OverlayService : AccessibilityService() {
         if (::prefs.isInitialized) prefs.sp.unregisterOnSharedPreferenceChangeListener(listener)
         listOfNotNull(panel, menuBubble, quickBubble).forEach { wm.removeView(it) }
         panel = null; menuBubble = null; quickBubble = null
+        handler.removeCallbacksAndMessages(null)
+        if (note != null) hideNote.run()
         super.onDestroy()
     }
 
@@ -67,38 +82,96 @@ class OverlayService : AccessibilityService() {
         val ok = n.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         })
-        if (ok) n.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
-            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, text.length)
-            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, text.length)
-        })
+        if (ok) select(n, text.length, text.length)
         return ok
     }
 
-    private fun focused(): AccessibilityNodeInfo? =
-        findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable && !it.isPassword }
+    private fun select(n: AccessibilityNodeInfo, from: Int, to: Int) =
+        n.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, from)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, to)
+        })
 
-    /** Возвращает true, если текст в поле изменился. */
+    /** Запасной путь для приложений, где прямая замена не работает: выделить всё и вставить. */
+    private fun paste(n: AccessibilityNodeInfo, old: String, text: String) {
+        getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("bliss", text))
+        n.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        val ok = select(n, 0, old.length) && n.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        if (!ok) say("Приложение не даёт менять поле. Результат скопирован, вставь вручную")
+    }
+
+    private fun usable(n: AccessibilityNodeInfo) = !n.isPassword &&
+        (n.isEditable || n.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT })
+
+    /** Пока палец на кружке, «активным» может считаться наше окно, поэтому смотрим все окна. */
+    private fun field(): AccessibilityNodeInfo? {
+        findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let { if (usable(it)) return it }
+        val roots = windows
+            .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+            .sortedByDescending { (if (it.isFocused) 2 else 0) + (if (it.isActive) 1 else 0) }
+            .mapNotNull { it.root }
+        for (root in roots) root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let { if (usable(it)) return it }
+        remembered?.let { if (it.refresh() && it.isVisibleToUser && usable(it)) return it }
+        // последний вариант: обойти экран и найти поле
+        val found = mutableListOf<AccessibilityNodeInfo>()
+        val queue = ArrayDeque(roots)
+        var seen = 0
+        while (queue.isNotEmpty() && seen++ < 3000) {
+            val n = queue.removeFirst()
+            if (n.isVisibleToUser && usable(n)) found += n
+            for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
+        }
+        return found.firstOrNull { it.isFocused } ?: found.singleOrNull()
+    }
+
+    /** Возвращает true, если получилось отправить новый текст в поле. */
     private fun translateField(decrypt: Boolean): Boolean {
-        val n = focused() ?: return fail("Сначала нажми на поле ввода")
+        val n = field() ?: return fail("Не вижу поле ввода. Нажми на него и попробуй ещё раз")
         val text = textOf(n)
-        if (text.isEmpty()) return fail("Сначала напиши текст")
+        if (text.isEmpty()) return fail("Поле пустое или приложение не даёт его прочитать")
         // повторное нажатие по уже переведённому возвращает оригинал
         val undo = !decrypt && n == lastNode && text == lastResult
-        val res = if (undo) lastOriginal
-        else Ciphers.safe(Ciphers.byId(prefs.cipherId), text, prefs.params, decrypt)
-            ?: return fail("Это не похоже на выбранный шифр")
-        if (!setText(n, res)) return fail("Это приложение не даёт менять текст")
+        var res = if (undo) lastOriginal else Ciphers.safe(Ciphers.byId(prefs.cipherId), text, prefs.params, decrypt)
+        if (decrypt && (res == null || res == text)) {
+            // выбран не тот шифр: угадываем
+            Ciphers.auto(text, prefs.params).firstOrNull()?.let { res = it.second; say("Расшифровано: " + it.first) }
+        }
+        val result = res ?: return fail("Этот текст не получается преобразовать выбранным шифром")
+        if (result == text) return fail("Текст не изменился: выбери другой шифр")
+        if (!setText(n, result)) paste(n, text, result)
+        else handler.postDelayed({ if (n.refresh() && textOf(n) == text) paste(n, text, result) }, 300)
         if (undo || decrypt) lastNode = null
-        else { lastNode = n; lastOriginal = text; lastResult = res }
+        else { lastNode = n; lastOriginal = text; lastResult = result }
         return true
     }
 
     // ---------- интерфейс поверх приложений ----------
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     private fun fail(s: String): Boolean {
-        Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+        say(s)
         return false
     }
+
+    /** Своя подсказка: системные всплывашки Android может скрывать. */
+    private fun say(s: String) {
+        handler.removeCallbacks(hideNote)
+        if (note != null) hideNote.run()
+        val v = TextView(this).apply {
+            text = s
+            setTextColor(Color.parseColor("#D9E5E5"))
+            textSize = 14f
+            gravity = Gravity.CENTER
+            maxWidth = dp(300)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            background = shape("#192233", 20)
+        }
+        wm.addView(v, params(-2, -2, WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL; y = dp(48)
+        })
+        note = v
+        handler.postDelayed(hideNote, 3000)
+    }
+
     private fun shape(color: String, radius: Int) = GradientDrawable().apply {
         setColor(Color.parseColor(color)); cornerRadius = dp(radius).toFloat()
     }

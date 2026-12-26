@@ -437,7 +437,7 @@ private fun SettingsTab(prefs: Prefs, params: Params, selected: String, update: 
                 Text("Ключ (Виженер, Бофорт, XOR, перестановка; для Гронсфельда цифры)")
                 Field(params.key, { update(params.copy(key = it)) }, "ключ")
             }
-            Panel("О приложении") { Text("blissTranscript 1.1 · шифров: ${Ciphers.all.size}") }
+            Panel("О приложении") { Text("blissTranscript 1.2 · шифров: ${Ciphers.all.size}") }
         }
     }
 }
