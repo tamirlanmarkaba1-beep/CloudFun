@@ -11,12 +11,25 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.SystemBarStyle
+import androidx.compose.animation.*
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.*
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
@@ -83,39 +96,143 @@ private fun App(prefs: Prefs) {
             .background(Brush.verticalGradient(0f to Color(0xFF323232), 0.55f to Color(0xFF202020)))
             .systemBarsPadding().imePadding()
     ) {
-        val id = open
-        when {
-            id != null -> {
-                BackHandler { open = null }
-                Detail(Ciphers.byId(id), params, selected == id, { selected = id; prefs.cipherId = id }) { open = null }
+        val holder = rememberSaveableStateHolder()
+        BackHandler(open != null) { open = null }
+        AnimatedContent(
+            targetState = open?.let { "c:$it" } ?: "t:$tab",
+            transitionSpec = {
+                val detail = targetState.startsWith("c:") || initialState.startsWith("c:")
+                if (detail) {
+                    (fadeIn(tween(260)) + scaleIn(tween(260), 0.92f)) togetherWith
+                        (fadeOut(tween(160)) + scaleOut(tween(200), 1.04f))
+                } else {
+                    val dir = if (targetState > initialState) 1 else -1
+                    (slideInHorizontally(tween(320)) { it / 4 * dir } + fadeIn(tween(320))) togetherWith
+                        (slideOutHorizontally(tween(320)) { -it / 4 * dir } + fadeOut(tween(160)))
+                }
+            },
+            modifier = Modifier.fillMaxSize(), label = "screen"
+        ) { screen ->
+            holder.SaveableStateProvider(screen) {
+                Box(Modifier.fillMaxSize()) {
+                    if (screen.startsWith("c:")) {
+                        val id = screen.removePrefix("c:")
+                        Detail(Ciphers.byId(id), params, selected == id, { selected = id; prefs.cipherId = id }) { open = null }
+                    } else when (screen) {
+                        "t:0" -> CipherGrid(selected) { open = it }
+                        "t:1" -> Auto(params)
+                        "t:2" -> Languages(params, update)
+                        else -> SettingsTab(prefs, params, selected, update)
+                    }
+                }
             }
-            tab == 0 -> CipherGrid(selected) { open = it }
-            tab == 1 -> Auto(params)
-            tab == 2 -> Languages(params, update)
-            else -> SettingsTab(prefs, params, selected, update)
         }
-        if (id == null) BottomBar(tab, { tab = it }, Modifier.align(Alignment.BottomCenter))
+        AnimatedVisibility(
+            open == null, Modifier.align(Alignment.BottomCenter),
+            enter = slideInVertically { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()
+        ) { BottomBar(tab) { tab = it } }
     }
 }
 
+/** Нажатие с «пружинкой». */
 @Composable
-private fun BottomBar(tab: Int, pick: (Int) -> Unit, modifier: Modifier) {
+private fun Modifier.bouncy(onClick: () -> Unit): Modifier {
+    val source = remember { MutableInteractionSource() }
+    val pressed by source.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        if (pressed) 0.93f else 1f, spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessMedium), label = "press"
+    )
+    return graphicsLayer { scaleX = scale; scaleY = scale }
+        .clickable(interactionSource = source, indication = null, onClick = onClick)
+}
+
+/** Плавное появление снизу; чем больше index, тем позже. */
+@Composable
+private fun Modifier.appear(index: Int): Modifier {
+    val a = remember { Animatable(0f) }
+    LaunchedEffect(Unit) { delay(index.coerceAtMost(8) * 35L); a.animateTo(1f, tween(280)) }
+    return graphicsLayer { alpha = a.value; translationY = (1f - a.value) * 24.dp.toPx() }
+}
+
+@Composable
+private fun BottomBar(tab: Int, pick: (Int) -> Unit) {
     val items = listOf(
         Triple("шифры", R.drawable.ic_lock, 94f), Triple("авто", R.drawable.ic_lock_open, 65f),
         Triple("языки", R.drawable.ic_abc, 65f), Triple("настройки", R.drawable.ic_settings, 87f)
     )
-    Row(
-        modifier.padding(start = 24.dp, end = 24.dp, bottom = 19.dp).fillMaxWidth().height(68.dp)
+    val total = items.sumOf { it.third.toDouble() }.toFloat()
+    val widths = items.map { it.third / total }
+    val centers = widths.indices.map { i -> widths.take(i).sum() + widths[i] / 2 }
+    fun indexAt(f: Float) = widths.indices.firstOrNull { f < widths.take(it + 1).sum() } ?: widths.lastIndex
+    fun widthAt(c: Float): Float {
+        val i = centers.indexOfLast { it <= c }
+        if (i < 0) return widths.first()
+        if (i == centers.lastIndex) return widths.last()
+        val t = (c - centers[i]) / (centers[i + 1] - centers[i])
+        return widths[i] + (widths[i + 1] - widths[i]) * t
+    }
+
+    val scope = rememberCoroutineScope()
+    val center = remember { Animatable(centers[tab]) }
+    var held by remember { mutableStateOf(false) }
+    val onPick by rememberUpdatedState(pick)
+    val current by rememberUpdatedState(tab)
+    val bounce = spring<Float>(0.7f, Spring.StiffnessMediumLow)
+    LaunchedEffect(tab) { center.animateTo(centers[tab], bounce) }
+    val grow by animateFloatAsState(if (held) 1.1f else 1f, label = "grow")
+
+    BoxWithConstraints(
+        Modifier.padding(start = 24.dp, end = 24.dp, bottom = 19.dp).fillMaxWidth().height(68.dp)
             .clip(RoundedCornerShape(34.dp)).background(Nav).padding(4.dp)
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    held = true
+                    var x = down.position.x
+                    var dragging = false
+                    var released = false
+                    while (true) {
+                        val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                        x = change.position.x
+                        if (!change.pressed) { released = true; break }
+                        if (kotlin.math.abs(x - down.position.x) > viewConfiguration.touchSlop) dragging = true
+                        if (dragging) {
+                            change.consume()
+                            val f = (x / size.width).coerceIn(centers.first(), centers.last())
+                            scope.launch { center.snapTo(f) }
+                        }
+                    }
+                    held = false
+                    // size уже без внутренних отступов
+                    val i = if (released) indexAt(x / size.width) else current
+                    if (released) onPick(i)
+                    scope.launch { center.animateTo(if (released) centers[i] else centers[current], bounce) }
+                }
+            }
     ) {
-        items.forEachIndexed { i, (label, icon, w) ->
-            Column(
-                Modifier.weight(w).fillMaxHeight().clip(RoundedCornerShape(30.dp))
-                    .background(if (i == tab) Sel else Color.Transparent).clickable { pick(i) },
-                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center
-            ) {
-                Icon(painterResource(icon), label, Modifier.size(32.dp), tint = Light)
-                Text(label, fontSize = 14.sp, lineHeight = 17.sp, maxLines = 1, softWrap = false)
+        val full = maxWidth
+        val pill = widthAt(center.value)
+        Box(
+            Modifier.offset { androidx.compose.ui.unit.IntOffset(((center.value - pill / 2) * full.toPx()).toInt(), 0) }
+                .width(full * pill).fillMaxHeight()
+                .graphicsLayer { scaleX = grow; scaleY = grow }
+                .clip(RoundedCornerShape(30.dp)).background(Sel)
+        )
+        Row(Modifier.fillMaxSize()) {
+            items.forEachIndexed { i, (label, icon, w) ->
+                val near = indexAt(center.value) == i
+                val scale by animateFloatAsState(if (near) 1.08f else 1f, spring(Spring.DampingRatioMediumBouncy), label = "icon")
+                Column(
+                    Modifier.weight(w).fillMaxHeight().semantics {
+                        role = Role.Tab
+                        selected = i == tab
+                        onClick { onPick(i); true }
+                    },
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center
+                ) {
+                    Icon(painterResource(icon), null, Modifier.size(32.dp).graphicsLayer { scaleX = scale; scaleY = scale }, tint = Light)
+                    Text(label, fontSize = 14.sp, lineHeight = 17.sp, maxLines = 1, softWrap = false)
+                }
             }
         }
     }
@@ -141,21 +258,23 @@ private fun CipherGrid(selected: String, open: (String) -> Unit) {
         Header("шифры") {
             Box(
                 Modifier.size(58.dp).clip(RoundedCornerShape(17.dp)).background(Blue)
-                    .clickable { search = !search; query = "" },
+                    .bouncy { search = !search; query = "" },
                 contentAlignment = Alignment.Center
             ) { Icon(painterResource(R.drawable.ic_search), "Поиск", Modifier.size(24.dp), tint = Light) }
         }
-        if (search) Field(query, { query = it }, "Найти шифр", Modifier.padding(horizontal = 14.dp).padding(bottom = 8.dp))
+        AnimatedVisibility(search, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+            Field(query, { query = it }, "Найти шифр", Modifier.padding(horizontal = 14.dp).padding(bottom = 8.dp))
+        }
         LazyVerticalGrid(
             GridCells.Fixed(2),
             contentPadding = PaddingValues(start = 14.dp, end = 14.dp, bottom = 100.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            items(list, key = { it.id }) { c ->
+            itemsIndexed(list, key = { _, c -> c.id }) { index, c ->
                 Column(
-                    Modifier.aspectRatio(162f / 159f).clip(RoundedCornerShape(17.dp)).background(Card)
+                    Modifier.animateItem().appear(index).aspectRatio(162f / 159f).clip(RoundedCornerShape(17.dp)).background(Card)
                         .then(if (c.id == selected) Modifier.border(2.dp, Sel, RoundedCornerShape(17.dp)) else Modifier)
-                        .clickable { open(c.id) }.padding(14.dp),
+                        .bouncy { open(c.id) }.padding(14.dp),
                     verticalArrangement = Arrangement.Bottom
                 ) {
                     Text(c.name, fontSize = 18.sp, lineHeight = 21.sp, fontWeight = FontWeight.Bold)
@@ -182,17 +301,18 @@ private fun Field(value: String, change: (String) -> Unit, hint: String, modifie
 
 @Composable
 private fun Pill(text: String, active: Boolean, modifier: Modifier = Modifier, click: () -> Unit) {
+    val color by animateColorAsState(if (active) Sel else Nav, tween(250), label = "pill")
     Box(
-        modifier.clip(RoundedCornerShape(30.dp)).background(if (active) Sel else Nav).clickable(onClick = click)
+        modifier.bouncy(click).clip(RoundedCornerShape(30.dp)).background(color)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         contentAlignment = Alignment.Center
-    ) { Text(text, fontSize = 15.sp, textAlign = TextAlign.Center) }
+    ) { AnimatedContent(text, label = "text") { Text(it, fontSize = 15.sp, textAlign = TextAlign.Center) } }
 }
 
 @Composable
-private fun Panel(title: String? = null, content: @Composable ColumnScope.() -> Unit) {
+private fun Panel(title: String? = null, modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
     Column(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(17.dp)).background(Card).padding(16.dp),
+        modifier.fillMaxWidth().animateContentSize().clip(RoundedCornerShape(17.dp)).background(Card).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         if (title != null) Text(title, fontWeight = FontWeight.Bold, fontSize = 17.sp)
@@ -242,8 +362,8 @@ private fun Auto(params: Params) {
         LazyColumn(contentPadding = PaddingValues(start = 14.dp, end = 14.dp, bottom = 100.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             item { Field(input, { input = it }, "Вставь шифр, я попробую угадать", lines = 3) }
             item { Pill("вставить из буфера", false) { input = clipboard.getText()?.text.orEmpty() } }
-            items(found) { (name, text) ->
-                Box(Modifier.clickable { clipboard.setText(AnnotatedString(text)) }) {
+            items(found, key = { it.second }) { (name, text) ->
+                Box(Modifier.animateItem().bouncy { clipboard.setText(AnnotatedString(text)) }) {
                     Panel(name) { Text(text) }
                 }
             }
@@ -257,8 +377,8 @@ private fun Languages(params: Params, update: (Params) -> Unit) {
         Header("языки")
         Column(Modifier.padding(horizontal = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Алфавит для сдвигов и расшифровки. Латиница работает всегда.", color = Dim, modifier = Modifier.padding(horizontal = 10.dp))
-            Ciphers.languages.forEach { (id, name) ->
-                Pill(name, params.lang == id, Modifier.fillMaxWidth()) { update(params.copy(lang = id)) }
+            Ciphers.languages.forEachIndexed { i, (id, name) ->
+                Pill(name, params.lang == id, Modifier.appear(i).fillMaxWidth()) { update(params.copy(lang = id)) }
             }
         }
     }
@@ -275,8 +395,10 @@ private fun SettingsTab(prefs: Prefs, params: Params, selected: String, update: 
     val context = LocalContext.current
     var enabled by remember { mutableStateOf(serviceEnabled(context)) }
     var bubble by remember { mutableStateOf(prefs.bubble) }
-    var delay by remember { mutableStateOf(prefs.delayMs) }
+    var quick by remember { mutableStateOf(prefs.quick) }
     LifecycleResumeEffect(Unit) { enabled = serviceEnabled(context); onPauseOrDispose { } }
+    // переключатель могли нажать в панели поверх приложений
+    LifecycleResumeEffect(Unit) { quick = prefs.quick; onPauseOrDispose { } }
 
     Column {
         Header("настройки")
@@ -285,8 +407,8 @@ private fun SettingsTab(prefs: Prefs, params: Params, selected: String, update: 
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Panel("Поверх других приложений") {
-                Text(if (enabled) "Включено. Нажми на кружок в любом приложении." else
-                    "Включи службу blissTranscript в спец. возможностях. Она читает текст в поле ввода, только пока включён живой перевод или нажата кнопка. Пароли не трогает, никуда ничего не отправляет.")
+                Text(if (enabled) "Включено. Кружки работают поверх любого приложения." else
+                    "Включи службу blissTranscript в спец. возможностях. Она читает поле ввода только после нажатия на кнопку. Пароли не трогает, никуда ничего не отправляет.")
                 Pill(if (enabled) "открыть спец. возможности" else "включить", !enabled, Modifier.fillMaxWidth()) {
                     context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                 }
@@ -300,8 +422,11 @@ private fun SettingsTab(prefs: Prefs, params: Params, selected: String, update: 
                     Text("Показывать кружок", Modifier.weight(1f))
                     Switch(bubble, { bubble = it; prefs.bubble = it })
                 }
-                Text("Пауза перед переводом: $delay мс")
-                Slider(delay.toFloat(), { delay = it.toInt() / 100 * 100; prefs.delayMs = delay }, valueRange = 200f..1500f)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Кружок «перевести»", Modifier.weight(1f))
+                    Switch(quick, { quick = it; prefs.quick = it })
+                }
+                Text("Напиши текст и нажми синий кружок. Второе нажатие вернёт оригинал.", color = Dim, fontSize = 13.sp)
             }
             Panel("Шифры") {
                 Text("Выбран: " + Ciphers.byId(selected).name)
@@ -312,7 +437,7 @@ private fun SettingsTab(prefs: Prefs, params: Params, selected: String, update: 
                 Text("Ключ (Виженер, Бофорт, XOR, перестановка; для Гронсфельда цифры)")
                 Field(params.key, { update(params.copy(key = it)) }, "ключ")
             }
-            Panel("О приложении") { Text("blissTranscript 1.0 · шифров: ${Ciphers.all.size}") }
+            Panel("О приложении") { Text("blissTranscript 1.1 · шифров: ${Ciphers.all.size}") }
         }
     }
 }

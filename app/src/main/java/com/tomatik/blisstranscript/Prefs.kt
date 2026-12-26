@@ -17,7 +17,8 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("bubble", true)
         set(v) = sp.edit().putBoolean("bubble", v).apply()
 
-    var delayMs: Int
-        get() = sp.getInt("delay", 500)
-        set(v) = sp.edit().putInt("delay", v).apply()
+    /** Отдельный кружок «перевести». */
+    var quick: Boolean
+        get() = sp.getBoolean("quick", true)
+        set(v) = sp.edit().putBoolean("quick", v).apply()
 }
